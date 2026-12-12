@@ -1,0 +1,1442 @@
+import ctypes
+from ctypes import wintypes
+
+
+try:
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
+except Exception:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        ctypes.windll.user32.SetProcessDPIAware()
+
+
+import tkinter as tk
+from tkinter import simpledialog, messagebox, ttk
+from pynput import mouse, keyboard as pynput_keyboard
+from pynput.mouse import Button, Controller as MouseController
+from pynput.keyboard import Controller as KeyController, Key
+import threading
+import time
+import os
+import keyboard as kb
+import pyautogui
+
+
+mouse_ctrl = MouseController()
+key_ctrl = KeyController()
+
+
+recording = False
+playing = False
+task_state = "idle"  # idle / recording / stopping_record / playing
+state_lock = threading.Lock()
+record_start_after_id = None
+playback_thread = None
+events = []  # 每项: [delay, etype, data]  注意用 list 不是 tuple，方便原地编辑
+record_start_time = 0
+current_name = None
+current_play_delay = 0.0
+current_play_action = ""
+play_start_index = 0  # 断点续播：从 events 的第几条开始
+
+
+mouse_listener = None
+key_listener = None
+
+
+BTN_MAP = {'Button.left': Button.left, 'Button.right': Button.right, 'Button.middle': Button.middle}
+
+
+RECORD_DIR = "recordings"
+os.makedirs(RECORD_DIR, exist_ok=True)
+CONFIG_PATH = "config.txt"
+FLAG_LOG_PATH = "flags.log"
+
+
+DEFAULT_HOTKEYS = {
+    "record": "alt+7",
+    "play": "alt+8",
+    "flag": "alt+f",
+}
+
+
+# ===== 配置读写 =====
+def load_config():
+    dpi, alpha = None, 0.9
+    pin = False
+    hotkeys = dict(DEFAULT_HOTKEYS)
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("DPI_SCALE="):
+                        dpi = float(line.split("=", 1)[1])
+                    elif line.startswith("ALPHA="):
+                        alpha = float(line.split("=", 1)[1])
+                    elif line.startswith("PIN="):
+                        pin = line.split("=", 1)[1].strip().lower() == "true"
+                    elif line.startswith("HOTKEY_RECORD="):
+                        hotkeys["record"] = line.split("=", 1)[1]
+                    elif line.startswith("HOTKEY_PLAY="):
+                        hotkeys["play"] = line.split("=", 1)[1]
+                    elif line.startswith("HOTKEY_FLAG="):
+                        hotkeys["flag"] = line.split("=", 1)[1]
+        except Exception:
+            pass
+    return dpi, alpha, pin, hotkeys
+
+
+def save_config():
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        f.write(f"DPI_SCALE={DPI_SCALE}\n")
+        f.write(f"ALPHA={ALPHA}\n")
+        f.write(f"PIN={PINNED}\n")
+        f.write(f"HOTKEY_RECORD={HOTKEYS['record']}\n")
+        f.write(f"HOTKEY_PLAY={HOTKEYS['play']}\n")
+        f.write(f"HOTKEY_FLAG={HOTKEYS['flag']}\n")
+
+
+DPI_SCALE, ALPHA, PINNED, HOTKEYS = load_config()
+
+
+def toggle_pin():
+    global PINNED
+    PINNED = not PINNED
+    root.attributes('-topmost', PINNED)
+    save_config()
+    menubar.entryconfig(0, label=("📌 取消置顶" if PINNED else "📌 置顶"))
+
+
+# ===== SendInput 底层鼠标模拟 =====
+user32 = ctypes.windll.user32
+
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
+                ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG))]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("mi", MOUSEINPUT)]
+
+
+def send_mouse_relative(dx, dy):
+    if dx == 0 and dy == 0:
+        return
+    extra = ctypes.pointer(wintypes.ULONG(0))
+    inp = INPUT(type=0, mi=MOUSEINPUT(dx, dy, 0, MOUSEEVENTF_MOVE, 0, extra))
+    user32.SendInput(1, ctypes.pointer(inp), ctypes.sizeof(INPUT))
+
+
+def send_mouse_click(down_flag, up_flag):
+    extra = ctypes.pointer(wintypes.ULONG(0))
+    inp_down = INPUT(type=0, mi=MOUSEINPUT(0, 0, 0, down_flag, 0, extra))
+    inp_up = INPUT(type=0, mi=MOUSEINPUT(0, 0, 0, up_flag, 0, extra))
+    user32.SendInput(1, ctypes.pointer(inp_down), ctypes.sizeof(INPUT))
+    time.sleep(0.02)
+    user32.SendInput(1, ctypes.pointer(inp_up), ctypes.sizeof(INPUT))
+
+
+def smooth_move_relative(target_x, target_y, steps=15, step_delay=0.008):
+    for i in range(1, steps + 1):
+        cur_x, cur_y = mouse_ctrl.position
+        next_x = cur_x + (target_x - cur_x) * (1 / (steps - i + 1))
+        next_y = cur_y + (target_y - cur_y) * (1 / (steps - i + 1))
+        dx = int(next_x - cur_x)
+        dy = int(next_y - cur_y)
+        send_mouse_relative(dx, dy)
+        time.sleep(step_delay)
+
+
+# ===== 录制 =====
+def on_click(x, y, button, pressed):
+    if recording and pressed:
+        now = time.time()
+        btn_name = 'left' if button == Button.left else ('right' if button == Button.right else 'middle')
+        events.append([now - record_start_time, 'click', (x, y, btn_name)])
+
+
+def on_press(key):
+    if recording:
+        now = time.time()
+        events.append([now - record_start_time, 'kdown', str(key).replace("'", "")])
+
+
+def on_release(key):
+    if recording:
+        now = time.time()
+        events.append([now - record_start_time, 'kup', str(key).replace("'", "")])
+
+
+def toggle_record():
+    # 快捷键回调可能来自后台线程，统一把 Tk 操作交给主线程。
+    root.after(0, _toggle_record_main)
+
+
+def _toggle_record_main():
+    with state_lock:
+        current_state = task_state
+    if current_state == "recording":
+        do_stop_record(stop_source="hotkey")
+    elif current_state == "idle":
+        do_start_record()
+    else:
+        status_label.config(text="状态：请先结束当前回放或录制任务", fg='orange')
+
+
+
+
+def record_button_action():
+    """区分鼠标按钮停止与快捷键停止。"""
+    with state_lock:
+        current_state = task_state
+    if current_state == "recording":
+        do_stop_record(stop_source="button")
+    elif current_state == "idle":
+        do_start_record()
+    else:
+        status_label.config(text="状态：请先结束当前回放或录制任务", fg='orange')
+
+
+
+
+def remove_record_stop_input(stop_source):
+    """移除结束录制所用的那次鼠标点击或快捷键按键，不碰其他动作。"""
+    if stop_source == "button":
+        for i in range(len(events) - 1, -1, -1):
+            if events[i][1] == "click":
+                events.pop(i)
+                break
+        return
+
+
+    if stop_source == "hotkey":
+        aliases = {
+            "alt": {"Key.alt", "Key.alt_l", "Key.alt_r"},
+            "ctrl": {"Key.ctrl", "Key.ctrl_l", "Key.ctrl_r"},
+            "shift": {"Key.shift", "Key.shift_l", "Key.shift_r"},
+            "win": {"Key.cmd", "Key.cmd_l", "Key.cmd_r"},
+        }
+        for token in HOTKEYS["record"].lower().split("+"):
+            names = aliases.get(token, {token})
+            down_index = None
+            for i in range(len(events) - 1, -1, -1):
+                if events[i][1] == "kdown" and events[i][2].lower() in {n.lower() for n in names}:
+                    down_index = i
+                    break
+            if down_index is None:
+                continue
+            key_name = events[down_index][2]
+            events.pop(down_index)
+            for i in range(down_index, len(events)):
+                if events[i][1] == "kup" and events[i][2] == key_name:
+                    events.pop(i)
+                    break
+
+
+
+
+
+
+
+
+def do_start_record():
+    global recording, events, mouse_listener, key_listener, current_name
+    global record_start_time, record_start_after_id, task_state
+
+
+    with state_lock:
+        if task_state != "idle":
+            status_label.config(text="状态：已有录制或回放任务正在运行", fg='orange')
+            return False
+        task_state = "recording"
+        recording = False
+        events = []
+        current_name = None
+        record_start_after_id = None
+
+
+    save_btn.pack_forget()
+    record_btn.config(text=f"停止录制 ({HOTKEYS['record']})")
+    update_ui_state()
+    status_label.config(text="状态：准备录制...", fg='orange')
+
+
+    def begin():
+        global recording, record_start_time, record_start_after_id
+        with state_lock:
+            if task_state != "recording":
+                return
+            recording = True
+            record_start_time = time.time()
+            record_start_after_id = None
+        status_label.config(text="状态：录制中...", fg='orange')
+
+
+    try:
+        mouse_listener = mouse.Listener(on_click=on_click)
+        key_listener = pynput_keyboard.Listener(on_press=on_press, on_release=on_release)
+        mouse_listener.start()
+        key_listener.start()
+        record_start_after_id = root.after(300, begin)
+        return True
+    except Exception as exc:
+        recording = False
+        for listener in (mouse_listener, key_listener):
+            if listener:
+                try:
+                    listener.stop()
+                except Exception:
+                    pass
+        with state_lock:
+            mouse_listener = None
+            key_listener = None
+            task_state = "idle"
+        record_btn.config(text=f"开始录制 ({HOTKEYS['record']})")
+        status_label.config(text=f"状态：无法启动录制：{exc}", fg='red')
+        update_ui_state()
+        return False
+
+
+def do_stop_record(stop_source="hotkey"):
+    global recording, mouse_listener, key_listener, record_start_after_id, task_state
+
+
+    with state_lock:
+        if task_state != "recording":
+            return
+        task_state = "stopping_record"
+        recording = False
+        pending_after = record_start_after_id
+        record_start_after_id = None
+        listeners = (mouse_listener, key_listener)
+
+
+    if pending_after is not None:
+        try:
+            root.after_cancel(pending_after)
+        except Exception:
+            pass
+
+
+    for listener in listeners:
+        if listener:
+            try:
+                listener.stop()
+            except Exception:
+                pass
+    for listener in listeners:
+        if listener and listener.ident is not None and listener.ident != threading.get_ident():
+            try:
+                listener.join()
+            except Exception:
+                pass
+
+
+    remove_record_stop_input(stop_source)
+
+
+    with state_lock:
+        mouse_listener = None
+        key_listener = None
+        task_state = "idle"
+
+
+    record_btn.config(text=f"开始录制 ({HOTKEYS['record']})")
+    if events:
+        save_btn.pack(pady=(5, 5), fill='x', padx=20, after=record_btn)
+    status_label.config(text=f"状态：已录制 {len(events)} 个动作", fg='blue')
+    update_ui_state()
+
+
+
+
+# ===== 回放 =====
+def resolve_key(k):
+    if k.startswith('Key.'):
+        return getattr(Key, k.split('.')[1])
+    return k
+
+
+def update_play_status():
+    play_status_label.config(text=f"{current_play_delay:.2f}s")
+    play_action_label.config(text=current_play_action)
+    if playing:
+        root.after(100, update_play_status)
+
+
+def update_ui_state():
+    """统一管理空闲、录制、回放三种状态下的主界面控件。"""
+    with state_lock:
+        current_state = task_state
+
+
+    is_playing = current_state == "playing"
+    is_recording = current_state in ("recording", "stopping_record")
+    show_save = bool(events) and current_name is None and not is_playing and not is_recording
+
+
+    # 先隐藏所有由状态管理的控件，再按状态统一恢复，避免 pack 顺序错乱。
+    managed_widgets = (
+        record_btn, save_btn, play_btn, flag_btn,
+        loop_label, loop_entry, saved_label, record_combo,
+        preview_label, btn_frame, play_status_label, play_action_label, status_label
+    )
+    for widget in managed_widgets:
+        widget.pack_forget()
+
+
+    if not is_playing:
+        record_btn.pack(pady=5, fill='x', padx=20)
+    if show_save:
+        save_btn.pack(pady=5, fill='x', padx=20)
+    if not is_recording:
+        play_btn.pack(pady=5, fill='x', padx=20)
+
+
+    if is_playing:
+        flag_btn.pack(pady=5, fill='x', padx=20)
+        play_status_label.pack(pady=(10, 0))
+        play_action_label.pack(pady=(0, 0))
+    else:
+        loop_label.pack()
+        loop_entry.pack()
+        saved_label.pack(pady=(10, 0))
+        record_combo.pack(fill='x', padx=20)
+        preview_label.pack(fill='x', padx=20, pady=(2, 0))
+        btn_frame.pack(pady=5, fill='x', padx=20)
+
+
+    status_label.pack(pady=15)
+
+
+
+
+
+
+
+
+def play_once():
+    """从 play_start_index 开始执行 events；WAIT/FAST 已在保存前压平进时间戳。"""
+    global playing, current_play_delay, current_play_action
+    last_t = events[play_start_index][0] if play_start_index < len(events) else 0
+    for delay, etype, data in events[play_start_index:]:
+        if not playing:
+            break
+        wait_until = time.monotonic() + max(0, delay - last_t)
+        while playing and time.monotonic() < wait_until:
+            time.sleep(min(0.05, max(0, wait_until - time.monotonic())))
+        if not playing:
+            break
+        last_t = delay
+        current_play_delay = delay
+
+
+        if etype == 'click':
+            x, y, btn = data
+            current_play_action = f"click ({x},{y},{btn})"
+            real_x = int(x / DPI_SCALE)
+            real_y = int(y / DPI_SCALE)
+            smooth_move_relative(real_x, real_y)
+            time.sleep(0.05)
+            if not playing:
+                break
+            if btn == 'left':
+                send_mouse_click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+            elif btn == 'right':
+                send_mouse_click(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+            else:
+                mouse_ctrl.click(BTN_MAP.get(f'Button.{btn}', Button.left))
+        elif etype == 'kdown':
+            current_play_action = f"kdown {data}"
+            try:
+                key_ctrl.press(resolve_key(data))
+            except Exception:
+                pass
+        elif etype == 'kup':
+            current_play_action = f"kup {data}"
+            try:
+                key_ctrl.release(resolve_key(data))
+            except Exception:
+                pass
+
+
+def _play_ui_started():
+    play_btn.config(text=f"停止回放 ({HOTKEYS['play']})")
+    status_label.config(text="状态：回放中...", fg='green')
+    update_ui_state()
+    update_play_status()
+
+
+def _play_ui_finished():
+    play_btn.config(text=f"开始回放 ({HOTKEYS['play']})")
+    status_label.config(text="状态：回放结束", fg='black')
+    update_ui_state()
+
+
+def play_loop(max_loops):
+    global playing, task_state, playback_thread
+    try:
+        root.after(0, _play_ui_started)
+        loop_count = 0
+        while playing and (max_loops == 0 or loop_count < max_loops):
+            play_once()
+            loop_count += 1
+    except Exception as exc:
+        root.after(0, lambda err=str(exc): status_label.config(text=f"状态：回放异常：{err}", fg='red'))
+    finally:
+        with state_lock:
+            playing = False
+            if task_state == "playing":
+                task_state = "idle"
+            playback_thread = None
+        root.after(0, _play_ui_finished)
+
+
+def start_playback_from_index(index):
+    """所有回放入口必须经过这里；同一时刻只允许一个录制/回放任务。"""
+    global playing, play_start_index, playback_thread, task_state
+
+
+    if not events:
+        status_label.config(text="状态：还没有录制内容", fg='red')
+        return False
+
+
+    try:
+        max_loops = int(loop_entry.get() or 1)
+        if max_loops < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        status_label.config(text="状态：循环次数必须是非负整数", fg='red')
+        return False
+
+
+    with state_lock:
+        if task_state != "idle":
+            status_label.config(text="状态：已有录制或回放任务正在运行", fg='orange')
+            return False
+        if not 0 <= index < len(events):
+            status_label.config(text="状态：回放起点无效", fg='red')
+            return False
+        task_state = "playing"
+        playing = True
+        play_start_index = index
+
+
+    try:
+        worker = threading.Thread(target=play_loop, args=(max_loops,), daemon=True)
+        playback_thread = worker
+        worker.start()
+        return True
+    except Exception as exc:
+        with state_lock:
+            playing = False
+            task_state = "idle"
+            playback_thread = None
+        status_label.config(text=f"状态：无法启动回放：{exc}", fg='red')
+        update_ui_state()
+        return False
+
+
+def _toggle_play_main():
+    with state_lock:
+        current_state = task_state
+    if current_state == "playing":
+        do_stop_play()
+    elif current_state == "idle":
+        do_start_play()
+    else:
+        status_label.config(text="状态：请先结束当前录制任务", fg='orange')
+
+
+def toggle_play():
+    # 快捷键回调可能来自后台线程，统一把 Tk 操作交给主线程。
+    root.after(0, _toggle_play_main)
+
+
+def do_start_play():
+    start_playback_from_index(0)
+
+
+def do_stop_play():
+    global playing
+    with state_lock:
+        if task_state != "playing":
+            return
+        playing = False
+    play_btn.config(text=f"开始回放 ({HOTKEYS['play']})")
+    status_label.config(text="状态：正在停止回放...", fg='red')
+
+
+def flag_issue():
+    if not playing:
+        status_label.config(text="状态：当前没有在回放，无法标记", fg='red')
+        return
+    with open(FLAG_LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(f"[{current_name or '未命名'}] 时间={current_play_delay:.4f}s 动作={current_play_action}\n")
+    status_label.config(text=f"状态：已标记问题点 @ {current_play_delay:.2f}s", fg='orange')
+
+
+
+
+# ===== wait / fast 事件的"压平"逻辑 =====
+def apply_wait_fast_and_flatten(raw_events):
+    """
+    raw_events 中可能包含 wait（增加后续事件延迟）和 fast（减少后续事件延迟）。
+    这个函数把它们"烘焙"进实际时间戳，生成一份只含 click/kdown/kup 的扁平化列表用于回放，
+    同时保留原始 raw_events（含 wait/fast 标记行）用于编辑器显示和保存。
+    """
+    flattened = []
+    offset = 0.0
+    for delay, etype, data in raw_events:
+        if etype == 'wait':
+            offset += float(data)
+            continue
+        if etype == 'fast':
+            offset -= float(data)
+            continue
+        flattened.append([delay + offset, etype, data])
+    return flattened
+
+
+def validate_wait_fast_timeline(raw_events):
+    """检查 WAIT/FAST 压平后的时间轴是否有效。"""
+    try:
+        flattened = apply_wait_fast_and_flatten(raw_events)
+        previous_time = 0.0
+        for delay, etype, data in flattened:
+            timestamp = float(delay)
+            if timestamp != timestamp or timestamp in (float("inf"), float("-inf")):
+                return False, "时间轴包含无效数值"
+            if timestamp < 0:
+                return False, "FAST 过大：会使后续事件出现负时间戳"
+            if timestamp < previous_time - 1e-9:
+                return False, "FAST 过大：会导致事件时间顺序倒退"
+            previous_time = timestamp
+    except (TypeError, ValueError, OverflowError):
+        return False, "WAIT/FAST 参数无效，请检查输入"
+    return True, ""
+
+
+# ===== 保存/加载：多套命名文件（带备注，含 wait/fast）=====
+def save_record():
+    global current_name
+    if not events:
+        status_label.config(text="状态：没有可保存的内容", fg='red')
+        return
+    default = current_name or ""
+    name = simpledialog.askstring("保存录制", "给这套动作起个名字：", initialvalue=default, parent=root)
+    if not name:
+        return
+
+
+    old_note = ""
+    old_path = os.path.join(RECORD_DIR, f"{name}.txt")
+    if os.path.exists(old_path):
+        with open(old_path, "r", encoding="utf-8") as f:
+            first_line = f.readline().strip()
+            if first_line.startswith("#"):
+                old_note = first_line[1:].strip()
+
+
+    note = simpledialog.askstring("备注", "给这套动作加个说明（可留空）：", initialvalue=old_note, parent=root)
+    if note is None:
+        note = ""
+
+
+    current_name = name
+    path = os.path.join(RECORD_DIR, f"{name}.txt")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"# {note}\n")
+        for delay, etype, data in events:
+            if etype == 'click':
+                x, y, btn = data
+                f.write(f"{delay:.4f} | click | {x}, {y}, {btn}\n")
+            elif etype in ('wait', 'fast'):
+                f.write(f"{delay:.4f} | {etype} | {data}\n")
+            else:
+                f.write(f"{delay:.4f} | {etype} | {data}\n")
+    refresh_record_list()
+    record_combo.set(name)
+    save_btn.pack_forget()
+    status_label.config(text=f"状态：已保存为 {name}.txt", fg='blue')
+
+
+def load_record():
+    global events, current_name
+    name = record_combo.get()
+    if not name:
+        status_label.config(text="状态：请先在下拉框选一个录制", fg='red')
+        return
+    path = os.path.join(RECORD_DIR, f"{name}.txt")
+    if not os.path.exists(path):
+        status_label.config(text="状态：文件不存在", fg='red')
+        return
+    loaded = []
+    note = ""
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+    for i, line in enumerate(lines):
+        line = line.strip()
+        if not line:
+            continue
+        if i == 0 and line.startswith("#"):
+            note = line[1:].strip()
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        delay = float(parts[0])
+        etype = parts[1]
+        if etype == 'click':
+            x_str, y_str, btn = [p.strip() for p in parts[2].split(",")]
+            loaded.append([delay, 'click', (int(x_str), int(y_str), btn)])
+        elif etype in ('wait', 'fast'):
+            loaded.append([delay, etype, float(parts[2])])
+        else:
+            loaded.append([delay, etype, parts[2]])
+    events = loaded
+    current_name = name
+    save_btn.pack_forget()
+    note_text = f"｜备注：{note}" if note else ""
+    status_label.config(text=f"状态：已加载「{name}」（{len(events)} 个动作）{note_text}", fg='blue')
+
+
+def delete_record():
+    name = record_combo.get()
+    if not name:
+        return
+    path = os.path.join(RECORD_DIR, f"{name}.txt")
+    if os.path.exists(path):
+        if messagebox.askyesno("确认删除", f"确定删除「{name}」吗？"):
+            os.remove(path)
+            refresh_record_list()
+            record_combo.set("")
+            preview_label.config(text="")
+            status_label.config(text=f"状态：已删除「{name}」", fg='blue')
+
+
+def refresh_record_list():
+    names = [f[:-4] for f in os.listdir(RECORD_DIR) if f.endswith(".txt")]
+    record_combo['values'] = sorted(names)
+
+
+def on_select_preview(event=None):
+    name = record_combo.get()
+    if not name:
+        return
+    path = os.path.join(RECORD_DIR, f"{name}.txt")
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            first_line = f.readline().strip()
+            note = first_line[1:].strip() if first_line.startswith("#") else "（无备注）"
+        preview_label.config(text=f"备注：{note}")
+
+
+# ===== 快捷键注册/重绑定 =====
+def register_hotkeys():
+    kb.add_hotkey(HOTKEYS["record"], toggle_record)
+    kb.add_hotkey(HOTKEYS["play"], toggle_play)
+    kb.add_hotkey(HOTKEYS["flag"], flag_issue)
+
+
+def unregister_hotkeys():
+    for hk in HOTKEYS.values():
+        try:
+            kb.remove_hotkey(hk)
+        except KeyError:
+            pass
+
+
+def rebind_hotkey(action, new_combo, display_label):
+    global HOTKEYS
+    unregister_hotkeys()
+    HOTKEYS[action] = new_combo
+    register_hotkeys()
+    save_config()
+    display_label.config(text=new_combo)
+    with state_lock:
+        current_state = task_state
+    is_recording = current_state in ("recording", "stopping_record")
+    is_playing = current_state == "playing"
+    record_btn.config(text=(f"停止录制 ({HOTKEYS['record']})" if is_recording else f"开始录制 ({HOTKEYS['record']})"))
+    play_btn.config(text=(f"停止回放 ({HOTKEYS['play']})" if is_playing else f"开始回放 ({HOTKEYS['play']})"))
+
+
+def capture_new_hotkey(action, display_label, capture_btn):
+    capture_btn.config(text="按下新按键...", state='disabled')
+    display_label.config(text="等待输入...")
+
+
+    def do_capture():
+        try:
+            combo = kb.read_hotkey(suppress=False)
+        except Exception:
+            combo = None
+        def apply_result():
+            capture_btn.config(text="修改", state='normal')
+            if combo:
+                rebind_hotkey(action, combo, display_label)
+            else:
+                display_label.config(text=HOTKEYS[action])
+        root.after(0, apply_result)
+
+
+    threading.Thread(target=do_capture, daemon=True).start()
+
+
+# ===== 设置窗口 =====
+def open_settings():
+    settings_win = tk.Toplevel(root)
+    settings_win.title("设置")
+    settings_win.geometry("300x400")
+    settings_win.attributes('-topmost', True)
+    settings_win.resizable(False, False)
+
+
+    tk.Label(settings_win, text="鼠标坐标缩放率", font=('Arial', 10, 'bold')).pack(pady=(15, 2))
+    tk.Label(settings_win, text="(屏幕DPI缩放，如150%填1.5)", fg='gray', font=('Arial', 8)).pack()
+    dpi_frame = tk.Frame(settings_win)
+    dpi_frame.pack(pady=(5, 15))
+    dpi_entry = tk.Entry(dpi_frame, width=10, justify='center')
+    dpi_entry.insert(0, str(DPI_SCALE))
+    dpi_entry.pack(side='left', padx=(0, 5))
+
+
+    def apply_dpi():
+        global DPI_SCALE
+        try:
+            value = float(dpi_entry.get())
+            if value <= 0:
+                raise ValueError
+            DPI_SCALE = value
+            save_config()
+            status_label.config(text=f"状态：缩放率已设为 {value}", fg='blue')
+        except ValueError:
+            status_label.config(text="状态：缩放率必须是正数", fg='red')
+
+
+    tk.Button(dpi_frame, text="应用", command=apply_dpi).pack(side='left')
+
+
+    tk.Label(settings_win, text="窗口透明度", font=('Arial', 10, 'bold')).pack(pady=(5, 2))
+    tk.Label(settings_win, text="(0~1 之间，越小越透明)", fg='gray', font=('Arial', 8)).pack()
+    alpha_frame = tk.Frame(settings_win)
+    alpha_frame.pack(pady=(5, 15))
+    alpha_entry = tk.Entry(alpha_frame, width=10, justify='center')
+    alpha_entry.insert(0, str(ALPHA))
+    alpha_entry.pack(side='left', padx=(0, 5))
+
+
+    def apply_alpha():
+        global ALPHA
+        try:
+            value = float(alpha_entry.get())
+            if not (0 < value <= 1):
+                raise ValueError
+            ALPHA = value
+            root.attributes('-alpha', ALPHA)
+            save_config()
+            status_label.config(text=f"状态：透明度已设为 {value}", fg='blue')
+        except ValueError:
+            status_label.config(text="状态：透明度必须是 0~1 之间的数", fg='red')
+
+
+    tk.Button(alpha_frame, text="应用", command=apply_alpha).pack(side='left')
+
+
+    tk.Label(settings_win, text="快捷键", font=('Arial', 10, 'bold')).pack(pady=(5, 5))
+
+
+    def add_hotkey_row(label_text, action_key):
+        row = tk.Frame(settings_win)
+        row.pack(pady=3, fill='x', padx=20)
+        tk.Label(row, text=label_text, width=8, anchor='w').pack(side='left')
+        value_label = tk.Label(row, text=HOTKEYS[action_key], width=10, relief='sunken')
+        value_label.pack(side='left', padx=5)
+        capture_btn = tk.Button(row, text="修改")
+        capture_btn.config(command=lambda: capture_new_hotkey(action_key, value_label, capture_btn))
+        capture_btn.pack(side='left')
+
+
+    add_hotkey_row("录制", "record")
+    add_hotkey_row("回放", "play")
+    add_hotkey_row("标记", "flag")
+
+
+# ===== 宏脚本编辑器（表格式） =====
+def open_editor():
+    editor_win = tk.Toplevel(root)
+    editor_win.title("宏脚本编辑器")
+    editor_win.geometry("520x520")
+
+
+    editor_pinned = [False]  # 用 list 包一层，方便内部函数修改
+    coord_viewer_running = [True]
+
+
+    def toggle_editor_pin():
+        editor_pinned[0] = not editor_pinned[0]
+        editor_win.attributes('-topmost', editor_pinned[0])
+        editor_pin_btn.config(text=("📌 取消置顶" if editor_pinned[0] else "📌 置顶"))
+
+
+    def update_coord_display():
+        if not coord_viewer_running[0]:
+            return
+        try:
+            x, y = pyautogui.position()
+            coord_label.config(text=f"X: {x}  Y: {y}")
+        except Exception:
+            pass
+        editor_win.after(50, update_coord_display)
+
+
+    def on_editor_close():
+        coord_viewer_running[0] = False
+        editor_win.destroy()
+
+
+    editor_win.protocol("WM_DELETE_WINDOW", on_editor_close)
+
+
+    top_bar = tk.Frame(editor_win)
+    top_bar.pack(fill='x', padx=10, pady=(10, 0))
+    editor_pin_btn = tk.Button(top_bar, text="📌 置顶", command=toggle_editor_pin, fg='black')
+    editor_pin_btn.pack(side='left')
+
+    coord_label = tk.Label(top_bar, text="X: --  Y: --", font=('Consolas', 11, 'bold'), fg='black')
+    coord_label.pack(side='left', padx=(15, 0))
+
+    play_from_here_btn = tk.Button(top_bar, text="从此处回放", fg='black')
+    play_from_here_btn.pack(side='right', padx=(4, 0))
+    apply_changes_btn = tk.Button(top_bar, text="应用", fg='black')
+    apply_changes_btn.pack(side='right', padx=(4, 0))
+
+
+    update_coord_display()
+
+
+    # ... 原来的 Treeview 和按钮行代码不变，继续往下放
+    columns = ("time", "type", "params")
+    tree = ttk.Treeview(editor_win, columns=columns, show="headings", height=14)
+    tree.heading("time", text="时间 (s)")
+    tree.heading("type", text="类型")
+    tree.heading("params", text="参数")
+    tree.column("time", width=80, anchor='center')
+    tree.column("type", width=100, anchor='center')
+    tree.column("params", width=280, anchor='w')
+    tree.pack(fill='both', expand=True, padx=10, pady=10)
+
+
+    def refresh_tree():
+        tree.delete(*tree.get_children())
+        for idx, (delay, etype, data) in enumerate(events):
+            if etype == 'click':
+                x, y, btn = data
+                param_str = f"{x}, {y}, {btn}"
+            elif etype in ('wait', 'fast'):
+                param_str = f"{data} s"
+            else:
+                param_str = str(data)
+            tree.insert("", "end", iid=str(idx), values=(f"{delay:.4f}", etype.upper(), param_str))
+
+
+    refresh_tree()
+
+
+    def get_selected_index():
+        sel = tree.selection()
+        if not sel:
+            return None
+        return int(sel[0])
+
+
+    def edit_selected():
+        idx = get_selected_index()
+        if idx is None:
+            messagebox.showinfo("提示", "请先选中一行", parent=editor_win)
+            return
+        delay, etype, data = events[idx]
+        new_delay = simpledialog.askstring("编辑时间戳", "时间 (秒)：", initialvalue=str(delay), parent=editor_win)
+        if new_delay is None:
+            return
+        try:
+            events[idx][0] = float(new_delay)
+        except ValueError:
+            messagebox.showerror("错误", "时间必须是数字", parent=editor_win)
+            return
+
+
+        if etype == 'click':
+            x, y, btn = data
+            new_params = simpledialog.askstring("编辑参数", "格式：x, y, left/right/middle",
+                                                 initialvalue=f"{x}, {y}, {btn}", parent=editor_win)
+            if new_params:
+                try:
+                    px, py, pbtn = [p.strip() for p in new_params.split(",")]
+                    events[idx][2] = (int(px), int(py), pbtn)
+                except Exception:
+                    messagebox.showerror("错误", "参数格式不对", parent=editor_win)
+                    return
+        elif etype in ('wait', 'fast'):
+            new_params = simpledialog.askstring("编辑时长", "秒数：", initialvalue=str(data), parent=editor_win)
+            if new_params:
+                try:
+                    events[idx][2] = float(new_params)
+                except ValueError:
+                    messagebox.showerror("错误", "必须是数字", parent=editor_win)
+                    return
+        else:  # kdown/kup
+            new_params = simpledialog.askstring("编辑按键", "键名：", initialvalue=str(data), parent=editor_win)
+            if new_params:
+                events[idx][2] = new_params
+        refresh_tree()
+
+
+    def delete_selected():
+        idx = get_selected_index()
+        if idx is None:
+            return
+        if messagebox.askyesno("确认", "删除这一行？", parent=editor_win):
+            del events[idx]
+            refresh_tree()
+
+
+    def insert_wait():
+        idx = get_selected_index()
+        if idx is None:
+            messagebox.showinfo("提示", "请先选中一个实际动作，WAIT 将插入在该动作之前。", parent=editor_win)
+            return
+        if events[idx][1] in ('wait', 'fast'):
+            messagebox.showinfo("提示", "请选择一个实际动作（点击或按键事件），不能选择 WAIT/FAST 标记。", parent=editor_win)
+            return
+
+
+        insert_at = idx
+        base_delay = events[idx][0]
+        val = simpledialog.askstring("插入等待", "在所选动作前等待秒数：", initialvalue="1.0", parent=editor_win)
+        if val is None:
+            return
+        try:
+            seconds = float(val)
+            if seconds != seconds or seconds in (float("inf"), float("-inf")) or seconds <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            messagebox.showerror("错误", "WAIT 秒数必须是大于 0 的有限数字", parent=editor_win)
+            return
+
+
+        candidate = [list(e) for e in events]
+        candidate.insert(insert_at, [base_delay, 'wait', seconds])
+        valid, reason = validate_wait_fast_timeline(candidate)
+        if not valid:
+            messagebox.showerror("无法插入 WAIT", reason + "。请检查当前时间轴。", parent=editor_win)
+            return
+
+
+        events.insert(insert_at, [base_delay, 'wait', seconds])
+        refresh_tree()
+
+
+    def insert_fast():
+        idx = get_selected_index()
+        if idx is None:
+            messagebox.showinfo("提示", "请先选中一个实际动作，FAST 将作用于该动作及其后续事件。", parent=editor_win)
+            return
+        if events[idx][1] in ('wait', 'fast'):
+            messagebox.showinfo("提示", "请选择一个实际动作（点击或按键事件），不能选择 WAIT/FAST 标记。", parent=editor_win)
+            return
+
+
+        insert_at = idx
+        base_delay = events[idx][0]
+        val = simpledialog.askstring("插入加速（跳过等待）", "在所选动作前跳过的秒数：", initialvalue="1.0", parent=editor_win)
+        if val is None:
+            return
+        try:
+            seconds = float(val)
+            if seconds != seconds or seconds in (float("inf"), float("-inf")) or seconds <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            messagebox.showerror("错误", "FAST 秒数必须是大于 0 的有限数字", parent=editor_win)
+            return
+
+
+        candidate = [list(e) for e in events]
+        candidate.insert(insert_at, [base_delay, 'fast', seconds])
+        valid, reason = validate_wait_fast_timeline(candidate)
+        if not valid:
+            messagebox.showerror("FAST 超出范围", reason + "。请减少 FAST 秒数后重试。", parent=editor_win)
+            return
+
+
+        events.insert(insert_at, [base_delay, 'fast', seconds])
+        refresh_tree()
+
+
+    def play_from_here():
+        idx = get_selected_index()
+        if idx is None:
+            messagebox.showinfo("提示", "请先选中一行作为起点", parent=editor_win)
+            return
+        editor_win.destroy()
+        start_playback_from_index(idx)
+
+
+    
+    def apply_changes():
+        global events, current_name
+
+
+        if not current_name:
+            messagebox.showerror("无法应用", "当前宏尚未保存。请先保存或加载一套 TXT 录制，再应用。", parent=editor_win)
+            return
+
+
+        path = os.path.join(RECORD_DIR, f"{current_name}.txt")
+        if not os.path.isfile(path):
+            messagebox.showerror("无法应用", f"找不到原 TXT 文件：{path}", parent=editor_win)
+            return
+
+
+        has_wait_fast = any(e[1] in ('wait', 'fast') for e in events)
+
+
+        # 有 WAIT/FAST 时先检查时间轴，再将标记计算进实际时间戳；
+        # 没有 WAIT/FAST 时，直接保存编辑器中的事件，不做压平处理。
+        if has_wait_fast:
+            valid, reason = validate_wait_fast_timeline(events)
+            if not valid:
+                messagebox.showerror("无法应用", reason + "。请先调整 WAIT/FAST 标记。", parent=editor_win)
+                return
+            output_events = apply_wait_fast_and_flatten(events)
+        else:
+            output_events = [list(e) for e in events]
+
+
+        if has_wait_fast:
+            confirm_title = "确认应用并覆盖 TXT"
+            confirm_text = (
+                f"这会将 WAIT/FAST 计算进实际时间戳，移除标记行，并覆盖原文件：{current_name}.txt\n\n"
+                "此操作无法自动恢复原文件，确定继续？"
+            )
+        else:
+            confirm_title = "确认保存编辑"
+            confirm_text = (
+                f"这会将当前编辑器中的修改写回并覆盖原文件：{current_name}.txt\n\n"
+                "确定继续？"
+            )
+
+
+        if not messagebox.askyesno(confirm_title, confirm_text, parent=editor_win):
+            return
+
+
+        temp_path = path + ".tmp"
+
+
+        try:
+            # 保留原 TXT 第一行的备注
+            with open(path, "r", encoding="utf-8") as source:
+                first_line = source.readline()
+            note_line = first_line if first_line.startswith("#") else "# \n"
+
+
+            # 先写临时文件，成功后再原子替换原文件
+            with open(temp_path, "w", encoding="utf-8", newline="\n") as target:
+                target.write(note_line)
+                for delay, etype, data in output_events:
+                    if etype == 'click':
+                        x, y, btn = data
+                        target.write(f"{delay:.4f} | click | {x}, {y}, {btn}\n")
+                    else:
+                        target.write(f"{delay:.4f} | {etype} | {data}\n")
+
+
+            os.replace(temp_path, path)
+
+
+        except Exception as exc:
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
+            messagebox.showerror("写入失败", f"原 TXT 文件未被替换。\n错误：{exc}", parent=editor_win)
+            return
+
+
+        # 只有 TXT 成功写回后，才更新内存中的事件列表
+        events = [list(e) for e in output_events]
+        refresh_tree()
+
+
+        if has_wait_fast:
+            status_label.config(text=f"状态：已应用并重写 {current_name}.txt", fg='blue')
+            messagebox.showinfo("应用完成", f"时间轴已重算，WAIT/FAST 标记已移除。\n已覆盖保存：{current_name}.txt", parent=editor_win)
+        else:
+            status_label.config(text=f"状态：编辑已保存至 {current_name}.txt", fg='blue')
+            messagebox.showinfo("保存完成", f"当前编辑已写回文件。\n已覆盖保存：{current_name}.txt", parent=editor_win)
+
+
+    def insert_action():
+        idx = get_selected_index()
+        if idx is None:
+            messagebox.showinfo("提示", "请先选中一行，新动作将插入在该行之后。", parent=editor_win)
+            return
+        if events[idx][1] in ('wait', 'fast'):
+            messagebox.showinfo("提示", "请选择一个实际动作（点击或按键事件），不能选择 WAIT/FAST 标记。", parent=editor_win)
+            return
+
+        base_delay = events[idx][0]
+        has_next = idx + 1 < len(events)
+        next_delay = events[idx + 1][0] if has_next else None
+
+        dialog = tk.Toplevel(editor_win)
+        dialog.title("插入动作")
+        dialog.geometry("320x280")
+        dialog.attributes('-topmost', True)
+        dialog.resizable(False, False)
+        dialog.transient(editor_win)
+        dialog.grab_set()
+
+        range_text = (
+            f"时间范围：{base_delay:.4f} ~ {next_delay:.4f}秒"
+            if has_next else
+            f"时间范围：> {base_delay:.4f}秒（没有下一行限制）"
+        )
+        tk.Label(dialog, text=range_text, fg='gray', font=('Arial', 8)).pack(pady=(10, 2))
+
+        tk.Label(dialog, text="时间 (秒)：").pack(pady=(5, 0))
+        time_entry = tk.Entry(dialog, justify='center')
+        default_time = base_delay + 0.1 if not has_next else (base_delay + next_delay) / 2
+        time_entry.insert(0, f"{default_time:.4f}")
+        time_entry.pack(pady=(0, 10))
+
+        action_type = tk.StringVar(value="click")
+        type_frame = tk.Frame(dialog)
+        type_frame.pack(pady=(0, 10))
+        tk.Radiobutton(type_frame, text="点击", variable=action_type, value="click").pack(side='left', padx=5)
+        tk.Radiobutton(type_frame, text="按键", variable=action_type, value="key").pack(side='left', padx=5)
+
+        captured = {"coord": None, "keys": None}
+
+        result_label = tk.Label(dialog, text="尚未读取", fg='gray')
+        result_label.pack(pady=(0, 5))
+
+        def read_coord():
+            coord_btn.config(text="等待点击...", state='disabled')
+            result_label.config(text="请把鼠标移到目标位置并点击左键...", fg='orange')
+
+            capture_listener = {"obj": None}
+
+            def on_capture_click(x, y, button, pressed):
+                if button == mouse.Button.left and pressed:
+                    captured["coord"] = (x, y)
+                    def apply_result():
+                        result_label.config(text=f"已读取坐标：({x}, {y})", fg='black')
+                        coord_btn.config(text="读取当前坐标", state='normal')
+                    dialog.after(0, apply_result)
+                    listener_obj = capture_listener["obj"]
+                    if listener_obj:
+                        listener_obj.stop()
+                    return False  # 停止监听
+
+            capture_listener["obj"] = mouse.Listener(on_click=on_capture_click)
+            capture_listener["obj"].start()
+
+        def read_keys():
+            read_btn.config(text="按下组合键...", state='disabled')
+            result_label.config(text="等待输入...", fg='gray')
+
+            def do_capture():
+                try:
+                    combo = kb.read_hotkey(suppress=False)
+                except Exception:
+                    combo = None
+                def apply_result():
+                    read_btn.config(text="读取按键", state='normal')
+                    if combo:
+                        captured["keys"] = combo
+                        result_label.config(text=f"已读取：{combo}", fg='black')
+                    else:
+                        result_label.config(text="没有读取到有效按键", fg='red')
+                dialog.after(0, apply_result)
+
+            threading.Thread(target=do_capture, daemon=True).start()
+
+        action_row = tk.Frame(dialog)
+        action_row.pack(pady=(0, 10))
+        coord_btn = tk.Button(action_row, text="读取当前坐标", command=read_coord)
+        read_btn = tk.Button(action_row, text="读取按键", command=read_keys)
+
+        def refresh_action_widgets(*_):
+            coord_btn.pack_forget()
+            read_btn.pack_forget()
+            result_label.config(text="尚未读取", fg='gray')
+            captured["coord"] = None
+            captured["keys"] = None
+            if action_type.get() == "click":
+                coord_btn.pack()
+            else:
+                read_btn.pack()
+
+        action_type.trace_add("write", refresh_action_widgets)
+        refresh_action_widgets()
+
+        def confirm_insert():
+            try:
+                new_time = float(time_entry.get())
+            except ValueError:
+                messagebox.showerror("错误", "时间必须是数字", parent=dialog)
+                return
+            if new_time <= base_delay or (has_next and new_time > next_delay):
+                messagebox.showerror("错误", "时间必须在所示范围内（不超出前后相邻动作）", parent=dialog)
+                return
+
+            new_events = []
+            if action_type.get() == "click":
+                if captured["coord"] is None:
+                    messagebox.showerror("错误", "请先点击「读取当前坐标」", parent=dialog)
+                    return
+                x, y = captured["coord"]
+                new_events.append([new_time, 'click', (x, y, 'left')])
+            else:
+                if not captured["keys"]:
+                    messagebox.showerror("错误", "请先点击「读取按键」并按下组合键", parent=dialog)
+                    return
+                tokens = captured["keys"].split("+")
+                step = 0.02
+                t = new_time
+                # 依次按下所有键，再按相反顺序依次松开，这样组合键的语义才正确
+                for token in tokens:
+                    new_events.append([t, 'kdown', token])
+                    t += step
+                for token in reversed(tokens):
+                    new_events.append([t, 'kup', token])
+                    t += step
+                # 保证所有新事件仍在允许范围内
+                if has_next and new_events[-1][0] > next_delay:
+                    messagebox.showerror("错误", "组合键展开后超出了允许的时间范围，请把插入时间往前调一点。", parent=dialog)
+                    return
+
+            events[idx+1:idx+1] = new_events
+            refresh_tree()
+            dialog.destroy()
+
+        btn_row2 = tk.Frame(dialog)
+        btn_row2.pack(pady=(10, 0))
+        tk.Button(btn_row2, text="插入", command=confirm_insert).pack(side='left', padx=5)
+        tk.Button(btn_row2, text="取消", command=dialog.destroy).pack(side='left', padx=5)
+
+
+    btn_row = tk.Frame(editor_win)
+    btn_row.pack(fill='x', padx=10, pady=(0, 10))
+    tk.Button(btn_row, text="编辑", command=edit_selected).pack(side='left', padx=2)
+    tk.Button(btn_row, text="删除", command=delete_selected).pack(side='left', padx=2)
+    tk.Button(btn_row, text="插入", command=insert_action).pack(side='left', padx=2)
+    tk.Button(btn_row, text="WAIT", command=insert_wait).pack(side='left', padx=2)
+    tk.Button(btn_row, text="SKIP", command=insert_fast).pack(side='left', padx=2)
+
+    play_from_here_btn.config(command=play_from_here)
+    apply_changes_btn.config(command=apply_changes)
+
+
+# ===== UI =====
+root = tk.Tk()
+root.title("Macro")
+root.geometry("300x400")
+
+
+if DPI_SCALE is None:
+    val = simpledialog.askstring(
+        "初次设置",
+        "请输入你的屏幕缩放率（例如 100% 填 1.0，150% 填 1.5）：",
+        initialvalue="1.0", parent=root
+    )
+    try:
+        DPI_SCALE = float(val)
+    except (TypeError, ValueError):
+        DPI_SCALE = 1.0
+    save_config()
+
+
+root.attributes('-alpha', ALPHA)
+root.attributes('-topmost', PINNED)
+
+
+# 菜单栏（置顶 / 编辑器 / 设置 收纳进这里，省主界面空间）
+menubar = tk.Menu(root)
+root.config(menu=menubar)
+menubar.add_command(label=("📌 取消置顶" if PINNED else "📌 置顶"), command=toggle_pin)
+menubar.add_command(label="编辑器", command=open_editor)
+menubar.add_command(label="设置", command=open_settings)
+
+
+record_btn = tk.Button(root, text=f"开始录制 ({HOTKEYS['record']})", command=record_button_action)
+record_btn.pack(pady=5, fill='x', padx=20)
+
+
+save_btn = tk.Button(root, text="保存当前录制", command=save_record)
+
+
+play_btn = tk.Button(root, text=f"开始回放 ({HOTKEYS['play']})", command=toggle_play)
+play_btn.pack(pady=5, fill='x', padx=20)
+
+
+flag_btn = tk.Button(root, text=f"标记问题点 ({HOTKEYS['flag']})", command=flag_issue, fg='red')
+
+
+loop_label = tk.Label(root, text="循环次数（0=无限）")
+loop_entry = tk.Entry(root)
+loop_entry.insert(0, "1")
+loop_entry.pack()
+
+
+saved_label = tk.Label(root, text="已保存的录制")
+record_combo = ttk.Combobox(root, state="readonly")
+record_combo.pack(fill='x', padx=20)
+record_combo.bind("<<ComboboxSelected>>", on_select_preview)
+
+
+preview_label = tk.Label(root, text="", fg='gray', wraplength=280, justify='left')
+preview_label.pack(fill='x', padx=20, pady=(2, 0))
+
+
+btn_frame = tk.Frame(root)
+btn_frame.pack(pady=5, fill='x', padx=20)
+tk.Button(btn_frame, text="加载", command=load_record).pack(side='left', expand=True, fill='x', padx=2)
+tk.Button(btn_frame, text="删除", command=delete_record).pack(side='left', expand=True, fill='x', padx=2)
+
+
+play_status_label = tk.Label(root, text="--", fg='purple', font=('Consolas', 16, 'bold'))
+play_status_label.pack(pady=(10, 0))
+
+
+play_action_label = tk.Label(root, text="--", fg='purple', font=('Consolas', 9))
+play_action_label.pack(pady=(0, 0))
+
+
+status_label = tk.Label(root, text="状态：待机", font=('Arial', 11, 'bold'))
+status_label.pack(pady=15)
+
+
+refresh_record_list()
+
+
+register_hotkeys()
+
+
+update_ui_state()
+root.mainloop()
+
