@@ -1312,7 +1312,6 @@ def open_editor():
         if idx is None:
             messagebox.showinfo("提示", "请先选中一行作为起点", parent=editor_win)
             return
-        editor_win.destroy()
         start_playback_from_index(idx)
 
     def apply_changes():
